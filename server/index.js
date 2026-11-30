@@ -12,7 +12,7 @@ import QRCode from 'qrcode';
 import { Server } from 'socket.io';
 import { DEFAULT_DURATIONS, Game } from './engine/game.js';
 
-const PORT = Number(process.env.PORT) || 3000;
+const PORT = Number(process.env.PORT) || 3003;
 const FAST = !!process.env.WITCH_FAST; // dev mode: every timer is 1/6 as long
 const ROOM_IDLE_MS = 10 * 60 * 1000; // a room nobody is connected to is deleted after 10 minutes
 const MAX_ROOMS = 200;
@@ -199,17 +199,15 @@ function isValidAction(a) {
   if (!isObject(a)) return false;
   switch (a.type) {
     case 'ready':
-    case 'mediumQuestion':
       return true;
     case 'cast':
-      return isString(a.spell) && Array.isArray(a.targets) && a.targets.length <= 4 && a.targets.every(isString);
+      return isString(a.spell) && Array.isArray(a.targets) && a.targets.length <= 4 && a.targets.every(isString)
+        && isOptionalString(a.question);
     case 'vote':
     case 'nominate':
       return isString(a.target);
-    case 'ghostMessage':
-      return isString(a.text);
-    case 'ghostAnswer':
-      return isString(a.answer);
+    case 'ghostReply':
+      return isOptionalString(a.answer) && isOptionalString(a.text);
     default:
       return false;
   }

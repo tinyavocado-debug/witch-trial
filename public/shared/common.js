@@ -14,7 +14,6 @@ export function phaseTitle(phase) {
       return phase.runoff ? `${name} Trial · Runoff` : `The ${name} ${phase.trial === 3 ? 'Trial' : 'Witch Trial'}`;
     }
     case 'verdict': return `The ${TRIAL_NAMES[phase.trial]} Verdict`;
-    case 'seance': return phase.seance === 1 ? 'The Séance' : 'The Second Séance';
     case 'nominate': return 'Final Trial · Nominations';
     case 'defense': return 'Final Trial · Defenses';
     case 'reveal': return 'The Reveal';
@@ -36,7 +35,6 @@ export function phaseHint(phase) {
         ? 'Vote for the player you find most suspicious. They become a Ghost, and their role stays hidden.'
         : 'Vote now, all at once. The condemned player\'s role will be revealed.';
     case 'verdict': return '';
-    case 'seance': return 'Each Ghost may send one message. The Medium may ask one yes-or-no question aloud — only the Medium sees the Ghosts\' answers. Then discuss openly.';
     case 'nominate': return 'Nominate your main suspect. The three most-named will stand trial.';
     case 'defense': return 'Each accused player has 20 seconds to defend themselves.';
     default: return '';
@@ -54,6 +52,18 @@ export const store = {
 let offset = 0;
 export function syncClock(timer) {
   if (timer?.serverNow) offset = timer.serverNow - Date.now();
+}
+
+// Where the first-speaker ritual of a discussion is right now, so every screen shows the same moment:
+// { stage: 'dark' } while the candles gutter, { stage: 'hop', litId } while the flame wanders,
+// { stage: 'landed', litId } while the chosen phone flares, or null once it's over.
+export function ritualFrame(ritual) {
+  if (!ritual) return null;
+  const t = Date.now() + offset - ritual.startsAt;
+  if (t >= ritual.endsAt) return null;
+  if (t >= ritual.landAt) return { stage: 'landed', litId: ritual.hops.at(-1).id };
+  const hop = ritual.hops.findLast((h) => h.at <= t);
+  return hop ? { stage: 'hop', litId: hop.id } : { stage: 'dark' };
 }
 
 export function remainingMs(timer) {

@@ -1,4 +1,4 @@
-import { el, FINAL_TRIAL, formatTime, phaseTitle, remainingMs, store, syncClock } from '/shared/common.js';
+import { el, FINAL_TRIAL, formatTime, phaseTitle, remainingMs, ritualFrame, store, syncClock } from '/shared/common.js';
 
 const socket = io();
 const $ = (id) => document.getElementById(id);
@@ -20,7 +20,7 @@ let lastSignature = '';
 // Local UI state, reset when the phase changes.
 let draft = { spell: null, targets: [], editing: false };
 let roleShown = false;
-const texts = { ghostMessage: '' };
+const texts = { question: '', reply: '', answer: null }; // the Séance question and a Ghost's reply
 const openPanels = new Set(); // which <details> panels the player has expanded
 
 // ---------- connection ----------
@@ -70,7 +70,7 @@ socket.on('state', (view) => {
     if (lastPhaseKey) navigator.vibrate?.(180);
     lastPhaseKey = key;
     draft = { spell: null, targets: [], editing: false };
-    texts.ghostMessage = '';
+    Object.assign(texts, { question: '', reply: '', answer: null });
     if (view.phase.type === 'roles' || view.phase.type === 'lobby') roleShown = false;
   }
   render();
@@ -96,11 +96,135 @@ function toast(message) {
 
 function updateTimer() {
   const node = $('barTimer');
-  const ms = state ? remainingMs(state.timer) : null;
+  const ms = state && !state.timer?.silent ? remainingMs(state.timer) : null;
   node.textContent = ms == null ? '' : (state.timer.pausedRemaining != null ? '⏸ ' : '') + formatTime(ms);
   node.classList.toggle('low', ms != null && ms <= 10_000);
+  tickLastCall();
 }
 setInterval(updateTimer, 250);
+
+// ---------- first-speaker ritual ----------
+// Every phone goes black; the flame lights each living player's phone in turn, then the chosen
+// player's flashes black and orange. It runs off the shared clock, so a phone that reconnects
+// mid-ritual picks it up at the right moment.
+
+let ritualKey = '';
+
+function updateRitual() {
+  const node = $('ritual');
+  const frame = joined && state?.phase.type === 'discuss' ? ritualFrame(state.phase.ritual) : null;
+  const mine = frame?.litId === state?.you.id;
+  const key = frame ? `${frame.stage}:${mine}` : '';
+  if (key === ritualKey) return;
+  ritualKey = key;
+  node.className = frame ? `ritual ${frame.stage} ${mine ? 'mine' : ''}` : 'ritual hidden';
+  if (!frame) return node.replaceChildren();
+  if (mine) navigator.vibrate?.(frame.stage === 'landed' ? [120, 80, 120, 80, 300] : 30);
+  const flame = el('div', { class: 'flame' }, '🕯️');
+  const content = {
+    dark: [el('p', { class: 'whisper' }, 'The candles gutter out…')],
+    hop: mine ? [flame] : [],
+    landed: mine ? [flame, el('div', { class: 'call' }, 'You speak first')] : [el('p', { class: 'whisper' }, 'The flame has chosen…')],
+  };
+  node.replaceChildren(...content[frame.stage]);
+}
+setInterval(updateRitual, 40);
+
+// ---------- last call ----------
+// When the host sounds a last call, every player who still owes an action is haunted by one of three
+// effects (picked by the server) until they act or time runs out. The effects never block a tap.
+// Everyone else just gets a line saying who the village is waiting on.
+
+const NUMBER_WORDS = ['No', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven'];
+const HURRY = {
+  roles: 'Tap “I know my role”.',
+  cast: 'Cast your spell before it is too late.',
+  vote: 'Cast your vote before it is too late.',
+  nominate: 'Name your suspect before it is too late.',
+  discuss: 'Say your piece. The vote is coming.',
+};
+const WAITING_LINE = {
+  eyes: (names) => `👁️ The village stares at ${names}…`,
+  knock: (names) => `🚪 The village knocks for ${names}…`,
+  candle: (names) => `🕯️ The candle burns low for ${names}…`,
+};
+
+let lastCallKey = '';
+let nextKnockAt = 0;
+
+const hauntingMe = () => !!state.phase.lastCall?.waiting.some((p) => p.id === state.you.id);
+
+function listNames(names) {
+  return names.length <= 2 ? names.join(' and ') : `${names.slice(0, -1).join(', ')}, and ${names.at(-1)}`;
+}
+
+function lastCallCaption(title) {
+  return el('div', { class: 'lc-caption' },
+    el('div', { class: 'lc-title display' }, title),
+    el('div', { class: 'lc-sub' }, HURRY[state.phase.type]));
+}
+
+// Pairs of eyes scattered around the edges of the screen, each blinking in its own time.
+function eyePairs(count) {
+  return Array.from({ length: count }, (_, i) => {
+    const angle = i * 2.4 + 0.6;
+    const x = 50 + 40 * Math.cos(angle);
+    const y = 50 + 38 * Math.sin(angle);
+    return el('div', { class: 'eye-pair', style: `left:${x}%;top:${y}%;--d:${(i * 0.45) % 2.7}s` }, el('i'), el('i'));
+  });
+}
+
+const HAUNTINGS = {
+  eyes(call) {
+    const n = Math.min(call.watchers, NUMBER_WORDS.length - 1);
+    const title = n ? `${NUMBER_WORDS[n]} pair${n === 1 ? '' : 's'} of eyes ${n === 1 ? 'is' : 'are'} upon you.` : 'Something is watching you.';
+    return [...eyePairs(Math.max(1, n)), lastCallCaption(title)];
+  },
+  knock: () => [lastCallCaption('Knock. Knock. Knock. The village is at your door.')],
+  candle: () => [
+    el('div', { class: 'lc-candle' }, el('div', { class: 'smoke' }), el('div', { class: 'flame' }), el('div', { class: 'wick' }), el('div', { class: 'wax' })),
+    lastCallCaption('The candle burns low…'),
+  ],
+};
+
+function renderLastCall() {
+  const node = $('lastCall');
+  const call = joined && state && hauntingMe() ? state.phase.lastCall : null;
+  const key = call ? `${state.phase.step}:${call.style}:${call.watchers}` : '';
+  document.body.classList.toggle('haunted', !!call);
+  if (key === lastCallKey) return;
+  if (call && !lastCallKey) navigator.vibrate?.(200);
+  lastCallKey = key;
+  nextKnockAt = 0;
+  node.className = call ? `last-call ${call.style}` : 'last-call hidden';
+  node.replaceChildren(...(call ? HAUNTINGS[call.style](call) : []));
+  tickLastCall();
+}
+
+// Keeps a haunting in step with the clock: the candle melts, the eyes creep closer, the knocks speed up.
+function tickLastCall() {
+  const node = $('lastCall');
+  if (!lastCallKey || !state?.timer) return;
+  const ms = remainingMs(state.timer);
+  node.style.setProperty('--left', Math.max(0, Math.min(1, ms / state.timer.duration)));
+  node.classList.toggle('low', ms < 5000);
+  node.classList.toggle('out', ms < 400);
+  const paused = state.timer.pausedRemaining != null;
+  if (state.phase.lastCall.style === 'knock' && !paused && Date.now() >= nextKnockAt) {
+    nextKnockAt = Date.now() + (ms < 6000 ? 1300 : 2600);
+    document.body.classList.remove('knocking');
+    void document.body.offsetWidth; // restart the shake animation
+    document.body.classList.add('knocking');
+    navigator.vibrate?.([70, 110, 70, 110, 70]);
+  }
+}
+
+// What everyone who isn't being hurried sees.
+function waitingNote() {
+  const call = state.phase.lastCall;
+  if (!call || hauntingMe()) return null;
+  return el('div', { class: 'waiting-note' }, WAITING_LINE[call.style](listNames(call.waiting.map((p) => p.name))));
+}
 
 // ---------- helpers ----------
 
@@ -130,10 +254,11 @@ function render() {
   const screen = $('screen');
   if (!joined || !state) screen.replaceChildren(...joinScreen());
   else {
-    const parts = (views[state.phase.type] ?? (() => []))();
+    const parts = [waitingNote(), ...(views[state.phase.type] ?? (() => []))()];
     if (state.allClues && state.phase.type !== 'reveal') parts.push(ghostSight());
     screen.replaceChildren(...parts.filter(Boolean));
   }
+  renderLastCall();
   updateTimer();
   restoreFocus();
 }
@@ -189,8 +314,16 @@ function rulesLink(text) {
 
 function ghostBanner() {
   if (!me().isGhost || state.phase.type === 'reveal') return null;
-  return el('div', { class: 'ghost-banner' }, '👻 You are a Ghost. Do not speak aloud. Your only voice is through the Séance. You can now see every clue the living receive.');
+  return el('div', { class: 'ghost-banner' }, `👻 You are a Ghost. Do not speak aloud. ${ghostVoice()} You can now see every clue the living receive.`);
 }
+
+function ghostVoice() {
+  return state.roleSet === 'simple'
+    ? 'Ghosts have no voice in this game.'
+    : 'If the Medium holds a Séance, you can answer them in secret.';
+}
+
+const SIDES = { village: 'Side: the Village', witch: 'Side: the Witch', werewolf: 'Side: nobody but yourself' };
 
 function roleCard() {
   const y = me();
@@ -203,11 +336,20 @@ function roleCard() {
   return el('div', { class: 'role-card fade-in', onclick: () => { roleShown = false; render(); } },
     el('div', { class: 'label' }, 'You are the'),
     el('div', { class: 'role-name' }, y.roleName),
-    el('div', { class: 'goal' }, y.goal),
-    el('div', { class: 'ability' }, y.ability),
+    el('div', { class: 'tagline' }, y.tagline),
+    el('div', { class: 'side' }, SIDES[y.team]),
+    el('div', { class: 'goal-box' },
+      el('div', { class: 'label' }, '🎯 Your goal'),
+      el('div', { class: 'goal' }, y.goal)),
     y.witchName ? el('div', { class: 'secret' }, `🐈‍⬛ The Witch is `, el('strong', {}, y.witchName), '.') : null,
+    el('div', { class: 'tips' },
+      el('div', { class: 'label' }, 'How to win'),
+      el('ul', {}, y.tips.map((t) => el('li', {}, t)))),
+    el('div', { class: 'label' }, 'Your power'),
+    el('div', { class: 'ability' }, y.ability),
     y.role === 'hunter' ? el('div', { class: 'muted', style: 'font-size:13px;margin-top:8px' }, y.trueScryUsed ? 'True Scry: used' : 'True Scry: available') : null,
     y.role === 'medium' ? el('div', { class: 'muted', style: 'font-size:13px;margin-top:8px' }, y.visionUsed ? 'Vision: used' : 'Vision: available from Round 2') : null,
+    y.role === 'medium' ? el('div', { class: 'muted', style: 'font-size:13px' }, y.seanceUsed ? 'Séance: used' : 'Séance: available once there is a Ghost') : null,
     el('div', { class: 'label', style: 'margin-top:12px' }, 'Tap to hide'));
 }
 
@@ -246,11 +388,34 @@ function ghostSight() {
       : el('p', { class: 'muted' }, 'No clues yet.'));
 }
 
-function ghostMessagesNode() {
-  if (!state.ghostMessages.length) return null;
+// A Ghost's reply to this round's Séance: Yes / No / Unclear, anything they want to write, or both.
+function seanceReply() {
+  const s = state.seance;
+  if (!s || !me().isGhost) return null;
+  if (s.myReply) {
+    const said = [s.myReply.answer, s.myReply.text && `“${s.myReply.text}”`].filter(Boolean).join(' ');
+    return el('div', { class: 'done-box' }, `You answered the Medium: ${said}`);
+  }
+  const input = el('textarea', { id: 'replyInput', rows: 3, maxlength: 200, placeholder: 'Write anything you like (optional)…' });
+  input.value = texts.reply;
+  input.addEventListener('input', () => { texts.reply = input.value; });
   return el('div', { class: 'stack' },
-    el('h3', { class: 'display' }, 'From beyond the veil'),
-    state.ghostMessages.map((m) => el('div', { class: 'ghost-msg' }, `“${m.text}”`)));
+    el('h3', { class: 'display' }, '🔮 The Medium holds a Séance'),
+    el('div', { class: 'ghost-msg' }, `“${s.question}”`),
+    el('p', { class: 'muted', style: 'font-size:14px' }, 'Reply before the discussion ends. Only the Medium will see it.'),
+    el('div', { class: 'answer-row' }, ['Yes', 'No', 'Unclear'].map((a) => el('button', {
+      class: texts.answer === a ? 'selected' : '',
+      onclick: () => { texts.answer = texts.answer === a ? null : a; render(); },
+    }, a))),
+    input,
+    el('button', { class: 'primary', onclick: () => act({ type: 'ghostReply', answer: texts.answer, text: texts.reply }) }, 'Send to the Medium'));
+}
+
+// The Medium's view of their Séance while the Ghosts are still replying.
+function seanceWaiting() {
+  const s = state.seance;
+  if (!s?.waitingFor?.length) return null;
+  return el('p', { class: 'muted' }, `Waiting for ${s.waitingFor.join(' and ')} to answer from beyond…`);
 }
 
 function playerButtons({ ids, selected = [], onPick }) {
@@ -271,6 +436,9 @@ const views = {
     return [
       el('h2', {}, `Welcome, ${me().name}`),
       el('p', { class: 'muted' }, 'Waiting for the host to begin. Keep this screen open.'),
+      state.roleSet === 'simple'
+        ? el('p', { class: 'muted' }, 'Simple game: the only roles are the Witch, the Familiar, and Villagers.')
+        : null,
       el('div', { class: 'stack' },
         el('h3', { class: 'display' }, `In the village (${state.players.length})`),
         el('div', { class: 'roster' }, state.players.map((p) => el('div', { class: 'row' }, p.name)))),
@@ -298,9 +466,15 @@ const views = {
       const targetNames = chosen.targets.map(nameOf).join(' & ');
       const label = state.spells.find((s) => s.key === chosen.type)?.label ?? chosen.type;
       return [
-        el('div', { class: 'done-box' }, `✨ ${label}${targetNames ? ` → ${targetNames}` : ''}`),
+        el('div', { class: 'done-box' }, `✨ ${label}${targetNames ? ` → ${targetNames}` : ''}${chosen.question ? `: “${chosen.question}”` : ''}`),
         el('p', { class: 'muted' }, 'Your spell will resolve when the round ends. You can still change it.'),
-        el('button', { onclick: () => { draft = { spell: chosen.type, targets: [...chosen.targets], editing: true }; render(); } }, 'Change spell'),
+        el('button', {
+          onclick: () => {
+            draft = { spell: chosen.type, targets: [...chosen.targets], editing: true };
+            texts.question = chosen.question ?? texts.question;
+            render();
+          },
+        }, 'Change spell'),
         inbox(),
         roleToggle(),
       ];
@@ -310,7 +484,7 @@ const views = {
     parts.push(el('div', { class: 'stack' },
       state.spells.map((s) =>
         el('button', {
-          class: `spell ${draft.spell === s.key ? 'selected' : ''} ${['trueScry', 'vision'].includes(s.key) ? 'special' : ''}`,
+          class: `spell ${draft.spell === s.key ? 'selected' : ''} ${['trueScry', 'vision', 'seance'].includes(s.key) ? 'special' : ''}`,
           onclick: () => { draft.spell = s.key; draft.targets = []; render(); },
         }, el('span', { class: 'name' }, s.label), el('span', { class: 'desc' }, s.desc)))));
 
@@ -331,14 +505,27 @@ const views = {
           },
         }));
       }
-      const ready = draft.targets.length === spell.targets;
-      parts.push(el('button', {
-        class: 'primary', disabled: !ready,
+      const isSeance = spell.key === 'seance';
+      const castButton = el('button', {
+        class: 'primary', disabled: draft.targets.length !== spell.targets || (isSeance && !texts.question.trim()),
         onclick: () => {
-          act({ type: 'cast', spell: draft.spell, targets: draft.targets });
+          act({ type: 'cast', spell: draft.spell, targets: draft.targets, question: isSeance ? texts.question : undefined });
           draft.editing = false;
         },
-      }, `Cast ${spell.label}`));
+      }, `Cast ${spell.label}`);
+      if (isSeance) {
+        const input = el('textarea', { id: 'questionInput', rows: 2, maxlength: 140, placeholder: 'Your question for the Ghosts…' });
+        input.value = texts.question;
+        input.addEventListener('input', () => {
+          texts.question = input.value;
+          castButton.disabled = !input.value.trim();
+        });
+        parts.push(
+          el('h3', { class: 'display' }, 'Ask the Ghosts a question'),
+          el('p', { class: 'muted', style: 'font-size:14px' }, 'They reply during the discussion. Only you will see what they say.'),
+          input);
+      }
+      parts.push(castButton);
     }
     if (draft.editing) parts.push(el('button', { class: 'ghost-btn', onclick: () => { draft.editing = false; render(); } }, 'Keep my previous spell'));
     parts.push(roleToggle());
@@ -348,15 +535,18 @@ const views = {
   discuss() {
     const round = state.phase.round;
     const fresh = state.inbox.filter((c) => c.round === round);
+    const first = state.phase.firstSpeaker;
     return [
+      el('div', { class: 'first-speaker' }, first.id === me().id ? '🕯️ The flame chose you. Speak first.' : `🕯️ ${first.name} speaks first.`),
       ghostBanner(),
-      fresh.length ? el('h3', { class: 'display' }, 'Your result') : null,
+      seanceReply(),
+      fresh.length ? el('h3', { class: 'display' }, fresh.length > 1 ? 'Your results' : 'Your result') : null,
       ...fresh.map(clueNode),
+      seanceWaiting(),
       el('p', { class: 'muted' }, me().isGhost
         ? 'Listen to the living argue.'
         : 'Share it, twist it, hide it, or lie. Nobody can see your screen.'),
       inbox({ exceptRound: round }),
-      ghostMessagesNode(),
       roleToggle(),
     ];
   },
@@ -390,83 +580,8 @@ const views = {
     }
     if (mine && trial.trial !== FINAL_TRIAL) {
       parts.push(el('div', { class: 'ghost-banner' },
-        '👻 You are now a Ghost. From this moment you may not speak aloud. At each Séance you can send one message of eight words or fewer, and answer the Medium\'s question. You can also now see every clue the living receive.'));
+        `👻 You are now a Ghost. From this moment you may not speak aloud. ${ghostVoice()} You can also now see every clue the living receive.`));
     }
-    return parts;
-  },
-
-  seance() {
-    const y = me();
-    const s = state.seance;
-    const parts = [ghostBanner()];
-    const messages = state.ghostMessages.filter((m) => m.seance === state.phase.seance);
-    const several = state.ghosts.length > 1;
-    // Every Ghost's message (or a placeholder until they send it), for everyone to read.
-    const messageNodes = (ghosts) => ghosts.map((g) => {
-      const m = messages.find((x) => x.from === g.name);
-      return m
-        ? el('div', { class: 'stack' }, el('h3', { class: 'display' }, `${g.name} speaks:`), el('div', { class: 'ghost-msg fade-in' }, `“${m.text}”`))
-        : el('div', { class: 'ghost-msg flicker', style: 'opacity:.55' }, `${g.name} stirs…`);
-    });
-
-    if (y.isGhost) {
-      if (!s.myMessage) {
-        const count = texts.ghostMessage.trim() ? texts.ghostMessage.trim().split(/\s+/).length : 0;
-        const input = el('textarea', { id: 'ghostInput', rows: 2, placeholder: 'Eight words or fewer…', maxlength: 100 });
-        input.value = texts.ghostMessage;
-        const counter = el('div', { class: `word-count ${count > 8 ? 'over' : ''}` }, `${count} / 8 words`);
-        input.addEventListener('input', () => {
-          texts.ghostMessage = input.value;
-          const n = input.value.trim() ? input.value.trim().split(/\s+/).length : 0;
-          counter.textContent = `${n} / 8 words`;
-          counter.classList.toggle('over', n > 8);
-        });
-        parts.push(
-          el('h3', { class: 'display' }, 'Send one message to the living'),
-          el('p', { class: 'muted', style: 'font-size:14px' }, 'Be cryptic. You may not reveal anyone\'s role outright.'),
-          input, counter,
-          el('button', { class: 'primary', onclick: () => act({ type: 'ghostMessage', text: texts.ghostMessage }) }, 'Send from beyond'));
-      } else {
-        parts.push(el('div', { class: 'ghost-msg' }, `“${s.myMessage}”`), el('p', { class: 'muted center' }, 'Your message has reached the living.'));
-      }
-      if (s.questionAsked && !s.myAnswer) {
-        parts.push(
-          el('h3', { class: 'display' }, '🔮 The Medium has asked a question aloud'),
-          el('p', { class: 'muted', style: 'font-size:14px' }, 'Answer silently. Only the Medium will see your answer.'),
-          el('div', { class: 'answer-row' }, ['Yes', 'No', 'Unclear'].map((a) =>
-            el('button', { class: 'primary', onclick: () => act({ type: 'ghostAnswer', answer: a }) }, a))));
-      } else if (s.myAnswer) {
-        parts.push(el('div', { class: 'done-box' }, `You answered the Medium: ${s.myAnswer}`));
-      } else if (s.mediumPresent) {
-        parts.push(el('p', { class: 'muted' }, 'Listen for the Medium\'s question. Your answer buttons will appear here.'));
-      }
-      parts.push(...messageNodes(state.ghosts.filter((g) => g.id !== y.id)));
-      return parts;
-    }
-
-    parts.push(...messageNodes(state.ghosts));
-
-    if (y.role === 'medium' && y.alive) {
-      const ghostWord = several ? 'the Ghosts' : 'the Ghost';
-      if (!s.questionAsked) {
-        parts.push(
-          el('h3', { class: 'display' }, `🔮 Ask ${ghostWord} one question`),
-          el('p', { class: 'muted', style: 'font-size:14px' },
-            `Say one yes-or-no question out loud, then tap below. ${several ? 'Each Ghost' : 'The Ghost'} will answer on their phone, and only you will see it.`),
-          el('button', { class: 'primary', onclick: () => act({ type: 'mediumQuestion' }) }, 'I have asked my question'));
-      } else {
-        for (const a of s.answers) {
-          const label = several ? `👻 ${a.from} answers: ` : '👻 The Ghost answers: ';
-          parts.push(a.answer
-            ? el('div', { class: 'done-box' }, label, el('strong', {}, a.answer))
-            : el('p', { class: 'muted' }, `Waiting for ${several ? a.from : 'the Ghost'} to answer…`));
-        }
-        parts.push(el('p', { class: 'muted', style: 'font-size:14px' }, 'Tell the village what you learned, or lie about it.'));
-      }
-    } else if (s.mediumPresent && s.questionAsked) {
-      parts.push(el('p', { class: 'muted center' }, `The Medium is consulting ${several ? 'the Ghosts' : 'the Ghost'}…`));
-    }
-    parts.push(inbox(), roleToggle());
     return parts;
   },
 

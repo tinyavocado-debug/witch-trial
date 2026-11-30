@@ -3,23 +3,29 @@
 // { ok: true } or { ok: false, error }.
 
 import { randomUUID } from 'node:crypto';
-import { assignRoles, MAX_PLAYERS, MIN_PLAYERS, ROLE_INFO } from './roles.js';
+import { assignRoles, MAX_PLAYERS, MIN_PLAYERS, ROLE_INFO, ROLE_SETS, roleSetFor } from './roles.js';
 import { resolveRound, SPELLS } from './spells.js';
 import { evaluate } from './outcome.js';
 import { pick, shuffle } from './util.js';
 
-// Seconds.
+// Seconds; 0 means the phase has no clock and waits for everyone, or for the host to move on or
+// sound a last call. Only the Final Trial defences and a last call show a countdown; a verdict
+// moves on by itself after a pause, without one.
 export const DEFAULT_DURATIONS = {
-  roles: 60,
-  cast: 60,
-  discuss: { 1: 90, 2: 150, 3: 150 },
-  vote: 60,
+  roles: 0,
+  cast: 0,
+  discuss: 0,
+  vote: 0,
   verdict: 12,
-  seance: 180,
-  nominate: 45,
+  nominate: 0,
   defense: 20,
-  reveal: 0, // untimed
+  lastCall: 10,
+  reveal: 0,
 };
+
+// Phases where the host can sound a last call, and the ways it can haunt the slow players' phones.
+const LAST_CALL_PHASES = ['roles', 'cast', 'discuss', 'vote', 'nominate'];
+const LAST_CALL_STYLES = ['eyes', 'knock', 'candle'];
 
 export const SCHEDULE = [
   { type: 'roles' },
@@ -29,18 +35,30 @@ export const SCHEDULE = [
   { type: 'verdict', trial: 1 },
   { type: 'cast', round: 2 },
   { type: 'discuss', round: 2 },
-  { type: 'seance', seance: 1 },
   { type: 'vote', trial: 2 },
   { type: 'verdict', trial: 2 },
   { type: 'cast', round: 3 },
   { type: 'discuss', round: 3 },
-  { type: 'seance', seance: 2 },
   { type: 'nominate' },
   { type: 'defense' },
   { type: 'vote', trial: 3 },
   { type: 'verdict', trial: 3 },
   { type: 'reveal' },
 ];
+
+// Each earlier trial leaves one fewer player alive. With four, two of them would leave just two at
+// the Final Trial, who can't vote for themselves and would always deadlock, so a table that small
+// skips the Second Trial.
+export function scheduleFor(playerCount) {
+  return playerCount >= 5 ? SCHEDULE : SCHEDULE.filter((s) => s.trial !== 2);
+}
+
+// Each discussion opens in the dark: a candle flame wanders between the living players' phones,
+// slowing as it goes, then lands on whoever speaks first and that phone flares. Times are in ms.
+const RITUAL = { darkMs: 800, hops: 16, firstHopMs: 90, lastHopMs: 690, landMs: 3000 };
+const hopMs = (i) => RITUAL.firstHopMs + (RITUAL.lastHopMs - RITUAL.firstHopMs) * (i / (RITUAL.hops - 1)) ** 2;
+// How long the ritual lasts.
+export const RITUAL_MS = RITUAL.darkMs + Array.from({ length: RITUAL.hops }, (_, i) => hopMs(i)).reduce((a, b) => a + b) + RITUAL.landMs;
 
 // Players condemned at earlier trials become Ghosts; the Final Trial ends the game and reveals the role.
 export const FINAL_TRIAL = 3;
@@ -51,8 +69,11 @@ export const INTRO_TEXT =
   'But be careful — not every supernatural creature serves them.';
 
 const MAX_NAME = 16;
-const MAX_GHOST_WORDS = 8;
+const MAX_QUESTION = 140;
+const MAX_GHOST_REPLY = 200;
 const GHOST_ANSWERS = ['Yes', 'No', 'Unclear'];
+
+const tidy = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
 
 const ok = { ok: true };
 const fail = (error) => ({ ok: false, error });
@@ -63,22 +84,27 @@ export class Game {
     this.rng = rng;
     this.now = now;
     this.players = [];
+    this.roleSet = 'full'; // a key of ROLE_SETS; kept across "play again"
     this.resetGame();
   }
 
   resetGame() {
     this.phaseIndex = -1;
     this.phase = { type: 'lobby' };
+    this.schedule = SCHEDULE; // the steps this game runs through; set by start()
+    this.dealtRoleSet = null; // the set actually dealt, which a small table can force to 'simple'
     this.timer = null; // { endsAt, duration } or { pausedRemaining, duration }
     this.ready = new Set();
     this.rounds = {}; // round -> { actions: { playerId: {type,targets} } }
     this.inbox = {}; // playerId -> [{round, kind, text}]
     this.trials = {}; // trial -> { candidates, votes, runoff, tally, condemnedId, noVerdict }
-    this.seances = {}; // n -> { messages: {ghostId: text}, asked, answers: {ghostId: answer} }
+    this.seances = {}; // round -> { question, replies: { ghostId: { answer, text } } }
     this.nominations = {};
+    this.lastFirstSpeaker = null;
+    this.lastCallStyle = null;
     this.nominees = [];
     this.nominationCounts = {};
-    this.used = { trueScry: false, vision: false };
+    this.used = { trueScry: false, vision: false, seance: false };
     this.outcome = null;
     for (const p of this.players) {
       p.role = null;
@@ -189,7 +215,9 @@ export class Game {
     if (this.players.length < MIN_PLAYERS) return fail(`Need at least ${MIN_PLAYERS} players.`);
     this.resetGame();
     this.players = shuffle(this.players, this.rng); // random seating order for display
-    const roles = assignRoles(this.players.map((p) => p.id), this.rng);
+    this.schedule = scheduleFor(this.players.length);
+    this.dealtRoleSet = roleSetFor(this.players.length, this.roleSet);
+    const roles = assignRoles(this.players.map((p) => p.id), this.rng, this.dealtRoleSet);
     for (const p of this.players) p.role = roles[p.id];
     this.enter(0);
     return ok;
@@ -199,21 +227,42 @@ export class Game {
 
   enter(index) {
     this.phaseIndex = index;
-    this.phase = { ...SCHEDULE[index] };
+    this.phase = { ...this.schedule[index] };
     const ph = this.phase;
     if (ph.type === 'cast') this.rounds[ph.round] = { actions: {} };
     if (ph.type === 'vote') {
       const candidates = ph.trial === FINAL_TRIAL && this.nominees.length >= 2 ? this.nominees : this.living().map((p) => p.id);
       this.trials[ph.trial] = { candidates, votes: {}, runoff: false, tally: null, condemnedId: null };
     }
-    if (ph.type === 'seance') this.seances[ph.seance] = { messages: {}, asked: false, answers: {} };
     if (ph.type === 'nominate') this.nominations = {};
+    if (ph.type === 'discuss') Object.assign(ph, this.chooseFirstSpeaker());
     if (ph.type === 'defense') {
       if (!this.nominees.length) return this.enter(index + 1);
       ph.index = 0;
     }
     if (ph.type === 'reveal') this.outcome = evaluate(this.players);
     this.startTimer(this.durationFor(ph));
+  }
+
+  // Picks who opens the discussion (not the same player twice in a row) and plans the flame's path:
+  // it walks the living in a shuffled circle and stops on them. Every screen plays it from `startsAt`.
+  chooseFirstSpeaker() {
+    const living = this.living();
+    const pool = living.length > 1 ? living.filter((p) => p.id !== this.lastFirstSpeaker) : living;
+    const chosen = pick(pool, this.rng);
+    this.lastFirstSpeaker = chosen.id;
+    const circle = [...shuffle(living.filter((p) => p !== chosen), this.rng), chosen];
+    const hops = [];
+    let at = RITUAL.darkMs;
+    for (let i = 0; i < RITUAL.hops; i++) {
+      const id = circle[(i + circle.length * RITUAL.hops - RITUAL.hops) % circle.length].id; // the last hop is `chosen`
+      hops.push({ id, at: Math.round(at) });
+      at += hopMs(i);
+    }
+    return {
+      firstSpeaker: { id: chosen.id, name: chosen.name },
+      ritual: { startsAt: this.now(), hops, landAt: Math.round(at), endsAt: Math.round(at + RITUAL.landMs) },
+    };
   }
 
   // Called when the timer runs out, the host skips, or everyone has acted.
@@ -261,6 +310,10 @@ export class Game {
     for (const [id, a] of Object.entries(actions)) {
       if (a.type === 'trueScry') this.used.trueScry = true;
       if (a.type === 'vision') this.used.vision = true;
+      if (a.type === 'seance') {
+        this.used.seance = true;
+        this.seances[round] = { question: a.question, replies: {} }; // the Ghosts reply during the discussion
+      }
       if (!results[id]) (this.inbox[id] ??= []).push({ round, kind: 'none', text: 'Your spell fizzled.' });
     }
     for (const p of this.living()) {
@@ -289,6 +342,7 @@ export class Game {
       trial.candidates = leaders;
       trial.votes = {};
       trial.tally = null;
+      delete this.phase.lastCall; // the runoff starts without a clock
       this.startTimer(this.durations.vote);
       return false;
     } else if (trialNo !== FINAL_TRIAL) {
@@ -326,9 +380,7 @@ export class Game {
       cast: () => this.actCast(p, action),
       vote: () => this.actVote(p, action.target),
       nominate: () => this.actNominate(p, action.target),
-      ghostMessage: () => this.actGhostMessage(p, action.text),
-      mediumQuestion: () => this.actMediumQuestion(p),
-      ghostAnswer: () => this.actGhostAnswer(p, action.answer),
+      ghostReply: () => this.actGhostReply(p, action),
     };
     if (!Object.hasOwn(handlers, action?.type)) return fail('Unknown action.');
     const result = handlers[action.type]();
@@ -347,10 +399,11 @@ export class Game {
     const list = ['scry', 'curse'];
     if (p.role === 'hunter' && !this.used.trueScry) list.push('trueScry');
     if (p.role === 'medium' && !this.used.vision && this.phase.round >= 2) list.push('vision');
+    if (p.role === 'medium' && !this.used.seance && this.ghosts().length) list.push('seance');
     return list;
   }
 
-  actCast(p, { spell, targets = [] }) {
+  actCast(p, { spell, targets = [], question }) {
     if (this.phase.type !== 'cast') return fail('It is not time to cast.');
     if (!p.alive) return fail('Ghosts cannot cast spells.');
     if (!this.availableSpells(p).includes(spell)) return fail('You cannot cast that spell.');
@@ -365,6 +418,13 @@ export class Game {
     }
     if (spell === 'curse' && people.some((t) => !t.alive)) {
       return fail('That spell needs living targets.');
+    }
+    if (spell === 'seance') {
+      question = tidy(question);
+      if (!question) return fail('Write your question for the Ghosts.');
+      if (question.length > MAX_QUESTION) return fail(`Keep your question under ${MAX_QUESTION} characters.`);
+      this.rounds[this.phase.round].actions[p.id] = { type: spell, targets, question };
+      return ok;
     }
     this.rounds[this.phase.round].actions[p.id] = { type: spell, targets };
     return ok;
@@ -389,37 +449,21 @@ export class Game {
     return ok;
   }
 
-  actGhostMessage(p, text) {
-    if (this.phase.type !== 'seance') return fail('The veil is closed.');
-    if (!this.isGhost(p)) return fail('Only a Ghost may speak from beyond.');
-    const s = this.seances[this.phase.seance];
-    if (s.messages[p.id]) return fail('You have already sent your message.');
-    const clean = String(text ?? '').replace(/\s+/g, ' ').trim();
-    const words = clean ? clean.split(' ').length : 0;
-    if (!words) return fail('Your message is empty.');
-    if (words > MAX_GHOST_WORDS) return fail(`Eight words or fewer (you have ${words}).`);
-    s.messages[p.id] = clean.slice(0, 100);
-    return ok;
-  }
-
-  // The Medium asks their question out loud; this only tells the Ghosts' phones to offer answers.
-  actMediumQuestion(p) {
-    if (this.phase.type !== 'seance') return fail('The veil is closed.');
-    if (p.role !== 'medium' || !p.alive) return fail('Only the Medium can question the Ghost.');
-    const s = this.seances[this.phase.seance];
-    if (s.asked) return fail('You have already asked your question.');
-    s.asked = true;
-    return ok;
-  }
-
-  actGhostAnswer(p, answer) {
-    if (this.phase.type !== 'seance') return fail('The veil is closed.');
+  // A Ghost answers the Medium's Séance during that round's discussion. Only the Medium sees it,
+  // as a clue that arrives the moment it's sent.
+  actGhostReply(p, { answer, text }) {
+    const s = this.phase.type === 'discuss' ? this.seances[this.phase.round] : null;
+    if (!s) return fail('No Séance is calling you.');
     if (!this.isGhost(p)) return fail('Only a Ghost may answer.');
-    const s = this.seances[this.phase.seance];
-    if (!s.asked) return fail('The Medium has not asked a question yet.');
-    if (s.answers[p.id]) return fail('You have already answered.');
-    if (!GHOST_ANSWERS.includes(answer)) return fail('Answer Yes, No, or Unclear.');
-    s.answers[p.id] = answer;
+    if (s.replies[p.id]) return fail('You have already answered.');
+    if (answer != null && !GHOST_ANSWERS.includes(answer)) return fail('Answer Yes, No, or Unclear.');
+    text = tidy(text);
+    if (text.length > MAX_GHOST_REPLY) return fail(`Keep your reply under ${MAX_GHOST_REPLY} characters.`);
+    if (!answer && !text) return fail('Choose an answer or write a reply.');
+    s.replies[p.id] = { answer: answer ?? null, text };
+    const medium = this.playerByRole('medium');
+    const said = [answer && `${answer}.`, text && `“${text}”`].filter(Boolean).join(' ');
+    (this.inbox[medium.id] ??= []).push({ round: this.phase.round, kind: 'seance', text: `👻 ${p.name}: ${said}` });
     return ok;
   }
 
@@ -431,6 +475,11 @@ export class Game {
         return this.start();
       case 'kick':
         return this.kick(arg);
+      case 'roleSet':
+        if (this.started) return fail('The roles can only be changed in the lobby.');
+        if (!Object.hasOwn(ROLE_SETS, arg)) return fail('Unknown set of roles.');
+        this.roleSet = arg;
+        return ok;
       case 'pause':
         if (!this.timer || this.timer.pausedRemaining != null) return fail('Nothing to pause.');
         this.timer = { pausedRemaining: Math.max(0, this.timer.endsAt - this.now()), duration: this.timer.duration };
@@ -445,6 +494,14 @@ export class Game {
         if (this.timer.pausedRemaining != null) this.timer.pausedRemaining += ms;
         else this.timer.endsAt += ms;
         this.timer.duration += ms;
+        return ok;
+      }
+      case 'lastCall': {
+        if (!LAST_CALL_PHASES.includes(this.phase.type)) return fail('There is nobody to hurry right now.');
+        if (this.phase.lastCall) return fail('The last call has already sounded.');
+        // A different effect from the previous last call, so it stays a surprise.
+        this.phase.lastCall = this.lastCallStyle = pick(LAST_CALL_STYLES.filter((s) => s !== this.lastCallStyle), this.rng);
+        this.startTimer(this.durations.lastCall);
         return ok;
       }
       case 'skip':
@@ -472,12 +529,13 @@ export class Game {
       pausedRemaining: this.timer.pausedRemaining ?? null,
       duration: this.timer.duration,
       serverNow: this.now(),
+      silent: this.phase.type === 'verdict', // a pause before moving on, not a countdown to show
     };
   }
 
   phaseView() {
     const ph = this.phase;
-    const view = { ...ph, step: this.phaseIndex, totalSteps: SCHEDULE.length };
+    const view = { ...ph, step: this.phaseIndex, totalSteps: this.schedule.length };
     if (ph.type === 'vote') {
       const trial = this.trials[ph.trial];
       view.runoff = trial.runoff;
@@ -486,6 +544,17 @@ export class Game {
     if (ph.type === 'defense') {
       const id = this.nominees[ph.index];
       view.defense = { id, name: this.player(id).name, index: ph.index, total: this.nominees.length };
+    }
+    // A last call hurries whoever hasn't acted yet, or everyone at the end of a discussion.
+    // `watchers` is how many are waiting on them: the eyes in the dark.
+    if (ph.lastCall) {
+      const eligible = this.eligible();
+      const waiting = ph.type === 'discuss' ? this.players : eligible.filter((p) => !this.hasActed(p.id));
+      view.lastCall = {
+        style: ph.lastCall,
+        waiting: waiting.map((p) => ({ id: p.id, name: p.name })),
+        watchers: ph.type === 'discuss' ? this.living().length - 1 : eligible.length - waiting.length,
+      };
     }
     return view;
   }
@@ -506,13 +575,15 @@ export class Game {
     };
   }
 
-  ghostMessages() {
-    return Object.entries(this.seances).flatMap(([n, s]) =>
-      Object.entries(s.messages).map(([id, text]) => ({ seance: Number(n), text, from: this.player(id).name })));
-  }
-
   trialViews() {
     return TRIALS.map((n) => this.trialView(n)).filter(Boolean);
+  }
+
+  // The set this game deals. In the lobby, once there are enough players to begin, it's what
+  // beginning now would deal, which can differ from the table screen's choice.
+  currentRoleSet() {
+    if (this.started) return this.dealtRoleSet;
+    return this.players.length >= MIN_PLAYERS ? roleSetFor(this.players.length, this.roleSet) : this.roleSet;
   }
 
   ghostsView() {
@@ -521,12 +592,13 @@ export class Game {
 
   publicView() {
     const acting = new Set(this.eligible().map((p) => p.id));
-    const seance = this.phase.type === 'seance' ? this.seances[this.phase.seance] : null;
-    const medium = this.playerByRole('medium');
     return {
       intro: INTRO_TEXT,
       minPlayers: MIN_PLAYERS,
       maxPlayers: MAX_PLAYERS,
+      roleSet: this.currentRoleSet(),
+      roleSetChoice: this.roleSet,
+      canLastCall: LAST_CALL_PHASES.includes(this.phase.type) && !this.phase.lastCall,
       phase: this.phaseView(),
       timer: this.timerView(),
       players: this.players.map((p) => ({
@@ -539,16 +611,6 @@ export class Game {
         done: acting.has(p.id) && this.hasActed(p.id),
       })),
       ghosts: this.ghostsView(),
-      ghostMessages: this.ghostMessages(),
-      seance: seance
-        ? {
-            ghostCount: this.ghosts().length,
-            messagesSent: Object.keys(seance.messages).length,
-            mediumPresent: !!medium?.alive,
-            questionAsked: seance.asked,
-            answeredCount: Object.keys(seance.answers).length,
-          }
-        : null,
       trials: this.trialViews(),
       nominees: this.nominees.map((id) => ({ id, name: this.player(id).name, count: this.nominationCounts?.[id] ?? 0 })),
       outcome: this.phase.type === 'reveal' ? this.outcome : null,
@@ -563,6 +625,7 @@ export class Game {
     const isGhost = this.isGhost(p);
     const view = {
       intro: INTRO_TEXT,
+      roleSet: this.currentRoleSet(),
       phase: this.phaseView(),
       timer: this.timerView(),
       players: this.players.map((q) => ({ id: q.id, name: q.name, alive: q.alive, ghost: this.isGhost(q) })),
@@ -573,15 +636,17 @@ export class Game {
         isGhost,
         role: p.role,
         roleName: info?.name ?? null,
+        tagline: info?.tagline ?? null,
         goal: info?.goal ?? null,
         ability: info?.ability ?? null,
+        tips: info?.tips ?? null,
         team: info?.team ?? null,
         witchName: p.role === 'familiar' ? this.playerByRole('witch').name : null,
         trueScryUsed: p.role === 'hunter' ? this.used.trueScry : undefined,
         visionUsed: p.role === 'medium' ? this.used.vision : undefined,
+        seanceUsed: p.role === 'medium' ? this.used.seance : undefined,
       },
       inbox: this.inbox[p.id] ?? [],
-      ghostMessages: this.ghostMessages(),
       ghosts: this.ghostsView(),
       trials: this.trialViews(),
       nominees: this.nominees.map((nid) => ({ id: nid, name: this.player(nid).name })),
@@ -594,21 +659,11 @@ export class Game {
     }
     if (ph.type === 'vote') view.myVote = this.trials[ph.trial].votes[p.id] ?? null;
     if (ph.type === 'nominate') view.myNomination = this.nominations[p.id] ?? null;
-    if (ph.type === 'seance') {
-      const s = this.seances[ph.seance];
-      const isMedium = p.role === 'medium' && p.alive;
-      view.seance = {
-        ghostCount: this.ghosts().length,
-        messagesSent: Object.keys(s.messages).length,
-        myMessage: isGhost ? s.messages[p.id] ?? null : null,
-        mediumPresent: !!this.playerByRole('medium')?.alive,
-        questionAsked: s.asked,
-        // The question is spoken aloud, but each answer reaches only the Medium (and the Ghost who gave it).
-        myAnswer: isGhost ? s.answers[p.id] ?? null : null,
-        answers: isMedium
-          ? this.ghosts().map((gh) => ({ from: gh.name, answer: s.answers[gh.id] ?? null }))
-          : null,
-      };
+    // A Séance cast this round: the Ghosts see the question and reply; the Medium sees who hasn't yet.
+    const seance = ph.type === 'discuss' ? this.seances[ph.round] : null;
+    if (seance && isGhost) view.seance = { question: seance.question, myReply: seance.replies[p.id] ?? null };
+    if (seance && p.role === 'medium') {
+      view.seance = { question: seance.question, waitingFor: this.ghosts().filter((g) => !seance.replies[g.id]).map((g) => g.name) };
     }
     // Ghosts see every clue the other players have received.
     if (isGhost) {

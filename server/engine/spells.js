@@ -1,4 +1,4 @@
-// Resolves one Spell Round. Order: Curses → investigations (Scry, True Scry, Vision) →
+// Resolves one Spell Round. Order: Curses → investigations (Scry, True Scry, Vision, Séance) →
 // what each non-Witch Curse revealed to its caster → what the Witch's Curse revealed.
 
 import { forgedClue, garble, trueClue, trueScryClue } from './clues.js';
@@ -10,6 +10,7 @@ export const SPELLS = {
   curse: { label: 'Curse', targets: 1, desc: 'Curse another player.' },
   trueScry: { label: 'True Scry', targets: 1, desc: 'Once per game. A reading no Curse can corrupt.' },
   vision: { label: 'Vision', targets: 0, desc: 'Once, in Round 2 or 3. A cryptic glimpse of the Witch.' },
+  seance: { label: 'Séance', targets: 0, desc: 'Once, from Round 2. Ask the Ghosts a question; only you see their replies.' },
 };
 
 const WITCH_FORGE_CHANCE = 0.7;
@@ -18,7 +19,7 @@ const WITCH_FORGE_CHANCE = 0.7;
  * @param {object} args
  * @param {number} args.round
  * @param {Array<{id,name,role,alive}>} args.players
- * @param {Record<string,{type:string,targets:string[]}>} args.actions  keyed by caster id
+ * @param {Record<string,{type:string,targets:string[],question?:string}>} args.actions  keyed by caster id
  * @param {object} args.visionContext  { witchLastSpell, witchFirstVoteName }
  * @returns {{ results: Record<string,Array<{round,kind,text}>> }}
  */
@@ -62,6 +63,9 @@ export function resolveRound({ round, players, actions, visionContext = {} }, rn
       const ctx = { players, medium: caster, round, ...visionContext };
       const text = corrupt(casterId, visionClue(ctx, rng, false), () => visionClue(ctx, rng, true));
       give(casterId, 'vision', `Vision: ${text}`);
+    } else if (a.type === 'seance') {
+      // The Ghosts' replies come from real players during the discussion, so no Curse can touch them.
+      give(casterId, 'seance', `Séance: you asked the Ghosts, “${a.question}”`);
     }
   }
 

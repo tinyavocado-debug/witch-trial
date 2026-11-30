@@ -43,6 +43,7 @@ body { overflow: hidden; }
 .vp.waiting .dot { background: var(--accent); animation: pulse 1.4s infinite; }
 .vp.ghost { color: var(--ghost); background: #1a2233; border-color: #2c3d57; }
 .vp.dead { opacity: 0.55; text-decoration: line-through; }
+.vp.slow { border-color: var(--accent); box-shadow: 0 0 14px color-mix(in srgb, var(--accent) 55%, transparent); animation: pulse 1.4s infinite; }
 .vp.offline .name::after { content: ' · offline'; color: var(--bad); font-size: 13px; }
 .vp .tag { margin-left: auto; font-size: 13px; color: var(--muted); }
 .vp .kick { margin-left: auto; min-height: 0; padding: 2px 10px; font-size: 14px; }
@@ -63,19 +64,13 @@ body { overflow: hidden; }
 .url { font-size: 26px; color: var(--accent); word-break: break-all; }
 .lobby .code { color: var(--accent); letter-spacing: 0.08em; }
 .lobby .steps { font-size: 20px; line-height: 1.7; color: var(--muted); }
+.role-set { margin-top: 10px; }
+.role-set .status-row { justify-content: flex-start; align-items: center; }
+.role-set p { margin: 8px 0 0; }
 
 .intro { font-family: var(--display); font-size: clamp(30px, 3.4vw, 46px); line-height: 1.35; max-width: 1000px; font-style: italic; }
 
-.ghost-msg {
-  font-family: var(--display); font-style: italic; color: var(--ghost);
-  font-size: clamp(34px, 4.2vw, 60px); max-width: 1000px; line-height: 1.25;
-  text-shadow: 0 0 24px rgba(159, 195, 230, 0.45);
-}
-.ghost-past { font-size: 20px; color: var(--ghost); opacity: 0.8; }
-
 .status-row { display: flex; gap: 14px; flex-wrap: wrap; justify-content: center; }
-.status { padding: 10px 16px; border-radius: 999px; background: var(--panel); border: 1px solid var(--line); font-size: 18px; color: var(--muted); }
-.status.on { color: var(--text); border-color: var(--accent); }
 
 .tally { display: flex; flex-direction: column; gap: 8px; width: min(640px, 100%); }
 .bar { display: grid; grid-template-columns: 160px 1fr 40px; align-items: center; gap: 12px; font-size: 20px; text-align: left; }
@@ -106,4 +101,23 @@ body { overflow: hidden; }
 
 .stack { display: flex; flex-direction: column; gap: 14px; align-items: flex-start; }
 
-.ghost-from { font-family: var(--body); font-style: normal; font-size: 16px; letter-spacing: 0.12em; text-transform: uppercase; opacity: 0.7; text-shadow: none; }
+.first-speaker { font-size: 30px; color: var(--accent); }
+
+/* The first-speaker ritual: the table goes dark while the flame passes along the living players' names. */
+.ritual {
+  position: fixed; inset: 0; z-index: 50; background: #000;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px;
+  padding: 40px; text-align: center;
+}
+.ritual.hidden { display: none; }
+.ritual .whisper { font-family: var(--display); font-style: italic; font-size: 32px; color: #6b5a44; animation: flicker 3s infinite; }
+.ritual .circle { display: flex; flex-wrap: wrap; justify-content: center; gap: 18px 34px; max-width: 1100px; }
+.ritual .circle span { font-family: var(--display); font-size: clamp(28px, 3.4vw, 48px); color: #3a3026; transition: color 0.08s, text-shadow 0.08s; }
+.ritual .circle span.lit { color: var(--accent); text-shadow: 0 0 18px var(--accent), 0 0 40px var(--accent-2); }
+.ritual .flame { font-size: 120px; filter: drop-shadow(0 0 32px var(--accent)); animation: flicker 1.2s infinite; }
+.ritual .chosen { font-size: clamp(56px, 8vw, 120px); color: var(--accent); text-shadow: 0 0 30px var(--accent-2); }
+@media (prefers-reduced-motion: reduce) {
+  .ritual .flame, .ritual .whisper { animation: none; }
+}
+
+.last-call { font-size: clamp(26px, 2.6vw, 38px); color: var(--accent); animation: flicker 2s infinite; }
