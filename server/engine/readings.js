@@ -9,10 +9,10 @@
 import { traitsOf } from './roles.js';
 import { pick } from './util.js';
 
-// Scry, True Scry and Vision seek information; a Curse disrupts it.
+// Scry, True Scry, Vision and Séance seek information; a Curse disrupts it.
 export function magicKind(action) {
   if (!action) return 'none';
-  return ['scry', 'trueScry', 'vision'].includes(action.type) ? 'investigative' : 'disruptive';
+  return ['scry', 'trueScry', 'vision', 'seance'].includes(action.type) ? 'investigative' : 'disruptive';
 }
 
 const HUNT_TEXT = {
@@ -88,7 +88,9 @@ export function curseReading(ctx) {
 // Who or what the target's own magic this round was about.
 function whisperSubject(action, { byId }) {
   if (!action) return null;
-  return action.type === 'vision' ? 'the Witch' : byId[action.targets[0]].name;
+  if (action.type === 'vision') return 'the Witch';
+  if (action.type === 'seance') return 'the Ghosts';
+  return byId[action.targets[0]].name;
 }
 
 export function witchCurseReading(targetName, affected) {

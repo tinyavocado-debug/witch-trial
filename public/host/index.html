@@ -20,11 +20,13 @@
     <aside class="village" id="village"></aside>
     <footer class="controls" id="controls">
       <span class="error" id="hostError"></span>
+      <button id="btnLastCall">🕯️ Last call</button>
       <button id="btnPause">Pause</button>
       <button id="btnAdd">+30s</button>
-      <button id="btnSkip">Skip ▸</button>
+      <button id="btnSkip">Next ▸</button>
     </footer>
   </div>
+  <div class="ritual hidden" id="ritual"></div>
   <script src="/socket.io/socket.io.js"></script>
   <script type="module" src="/host/host.js"></script>
 </body>

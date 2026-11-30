@@ -6,13 +6,14 @@ import { io } from 'socket.io-client';
 
 const room = process.argv[2];
 const count = Number(process.argv[3]) || 5;
-const url = process.argv[4] || 'http://localhost:3000';
+const url = process.argv[4] || 'http://localhost:3003';
 if (!room) {
   console.log('Usage: npm run bots -- <village code> [count] [url]   (the code is on the table screen)');
   process.exit(1);
 }
 const NAMES = ['Agatha', 'Barnaby', 'Cordelia', 'Dorian', 'Esme', 'Fitz', 'Gwendolyn', 'Hollis', 'Isolde', 'Jasper', 'Keziah'];
 const GHOST_LINES = ['The quiet one counts the votes.', 'Two monsters argued, but only one lied.', 'Trust the second clue, not the first.'];
+const QUESTIONS = ['Is the Witch still alive?', 'Should we trust the last Scry?', 'Did the Witch vote for me?'];
 
 const pick = (list) => list[Math.floor(Math.random() * list.length)];
 const later = (fn) => setTimeout(fn, 400 + Math.random() * 2500);
@@ -21,7 +22,6 @@ function startBot(name) {
   const socket = io(url);
   let token = null;
   let lastKey = '';
-  const messagedSeances = new Set();
 
   const act = (action) => socket.emit('player:act', action, (res) => {
     if (!res.ok) console.log(`[${name}] ${action.type} rejected: ${res.error}`);
@@ -38,7 +38,7 @@ function startBot(name) {
     if (v.removed) return socket.close();
     const me = v.you;
     const ph = v.phase;
-    const key = `${ph.type}:${ph.step}:${ph.runoff}:${v.seance?.questionAsked}`;
+    const key = `${ph.type}:${ph.step}:${ph.runoff}:${!!v.seance}`;
     if (key === lastKey) return;
     lastKey = key;
     const others = v.players.filter((p) => p.id !== me.id);
@@ -46,12 +46,8 @@ function startBot(name) {
 
     if (ph.type === 'reveal') return console.log(`[${name}] ${me.roleName} — ${me.won ? 'won' : 'lost'}`);
     if (ph.type === 'roles') later(() => act({ type: 'ready' }));
-    if (!me.alive && ph.type === 'seance') {
-      if (!v.seance.myMessage && !messagedSeances.has(ph.seance)) {
-        messagedSeances.add(ph.seance);
-        later(() => act({ type: 'ghostMessage', text: pick(GHOST_LINES) }));
-      }
-      if (v.seance.questionAsked && !v.seance.myAnswer) later(() => act({ type: 'ghostAnswer', answer: pick(['Yes', 'No', 'Unclear']) }));
+    if (me.isGhost && v.seance && !v.seance.myReply) {
+      later(() => act({ type: 'ghostReply', answer: pick(['Yes', 'No', 'Unclear', null]), text: pick([...GHOST_LINES, '']) || 'Boo.' }));
     }
     if (!me.alive) return;
 
@@ -60,16 +56,13 @@ function startBot(name) {
       let targets = [];
       if (spell.key === 'curse') targets = [pick(livingOthers).id];
       else if (spell.targets === 1) targets = [pick(others).id];
-      later(() => act({ type: 'cast', spell: spell.key, targets }));
+      later(() => act({ type: 'cast', spell: spell.key, targets, question: spell.key === 'seance' ? pick(QUESTIONS) : undefined }));
     }
     if (ph.type === 'vote') {
       const options = ph.candidates.filter((c) => c.id !== me.id);
       later(() => act({ type: 'vote', target: pick(options).id }));
     }
     if (ph.type === 'nominate') later(() => act({ type: 'nominate', target: pick(livingOthers).id }));
-    if (ph.type === 'seance' && me.role === 'medium' && !v.seance.questionAsked) {
-      later(() => act({ type: 'mediumQuestion' }));
-    }
   });
 }
 

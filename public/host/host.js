@@ -1,4 +1,4 @@
-import { el, FINAL_TRIAL, formatTime, phaseHint, phaseTitle, remainingMs, store, syncClock } from '/shared/common.js';
+import { el, FINAL_TRIAL, formatTime, phaseHint, phaseTitle, remainingMs, ritualFrame, store, syncClock } from '/shared/common.js';
 
 const socket = io();
 const $ = (id) => document.getElementById(id);
@@ -61,8 +61,11 @@ function command(cmd, arg) {
 
 $('btnPause').onclick = () => command(state?.timer?.pausedRemaining != null ? 'resume' : 'pause');
 $('btnAdd').onclick = () => command('addTime');
+$('btnLastCall').onclick = () => command('lastCall');
 $('btnSkip').onclick = () => {
-  if (confirm('Skip to the next step?')) command('skip');
+  // Moving on while someone still owes a spell or vote is worth a second thought; ending a discussion isn't.
+  const waiting = state?.players.some((p) => p.acting && !p.done);
+  if (!waiting || confirm('Move on without waiting for everyone?')) command('skip');
 };
 
 // ---------- rendering ----------
@@ -81,6 +84,34 @@ function updateTimer() {
 }
 setInterval(updateTimer, 200);
 
+// The first-speaker ritual, in step with the phones: the table goes dark, the flame passes along
+// the living players' names, then the chosen name is announced.
+let ritualKey = '';
+
+function updateRitual() {
+  const node = $('ritual');
+  const ritual = state?.phase.type === 'discuss' ? state.phase.ritual : null;
+  const frame = ritualFrame(ritual);
+  const key = frame ? `${frame.stage}:${frame.litId ?? ''}` : '';
+  if (key === ritualKey) return;
+  ritualKey = key;
+  node.className = frame ? `ritual ${frame.stage}` : 'ritual hidden';
+  if (!frame) return node.replaceChildren();
+  const nameOf = (id) => state.players.find((p) => p.id === id)?.name ?? '?';
+  const circle = [...new Set(ritual.hops.map((h) => h.id))];
+  const content = {
+    dark: [el('p', { class: 'whisper' }, 'The candles gutter out…')],
+    hop: [el('div', { class: 'circle' }, circle.map((id) => el('span', { class: id === frame.litId ? 'lit' : '' }, nameOf(id))))],
+    landed: [
+      el('div', { class: 'flame' }, '🕯️'),
+      el('div', { class: 'chosen display' }, nameOf(frame.litId)),
+      el('p', { class: 'whisper' }, 'The flame has chosen. Speak first.'),
+    ],
+  };
+  node.replaceChildren(...content[frame.stage]);
+}
+setInterval(updateRitual, 40);
+
 function render() {
   if (!state) return;
   const { phase } = state;
@@ -92,7 +123,7 @@ function render() {
   renderControls();
 
   const stage = $('stage');
-  stage.replaceChildren(...(screens[phase.type] ?? (() => []))().filter(Boolean));
+  stage.replaceChildren(...[lastCallNode(), ...(screens[phase.type] ?? (() => []))()].filter(Boolean));
   // Entrance animations play once per phase, not on every broadcast.
   const phaseKey = `${phase.type}:${phase.step}:${phase.runoff ?? ''}:${phase.defense?.index ?? ''}`;
   if (phaseKey === lastPhaseKey) stage.querySelectorAll('.fade-in').forEach((n) => n.classList.remove('fade-in'));
@@ -117,10 +148,33 @@ function renderControls() {
   $('btnPause').textContent = timer?.pausedRemaining != null ? 'Resume' : 'Pause';
   $('btnPause').disabled = !timer;
   $('btnAdd').disabled = !timer;
+  $('btnLastCall').classList.toggle('hidden', !state.canLastCall);
+}
+
+// What the table says while a last call haunts the slow players' phones.
+const LAST_CALL_LINES = {
+  eyes: (names) => `The village stares at ${names}…`,
+  knock: (names) => `The village knocks for ${names}…`,
+  candle: (names) => `The candle burns low for ${names}…`,
+};
+const LAST_CALL_ICONS = { eyes: '👁️', knock: '🚪', candle: '🕯️' };
+
+function listNames(names) {
+  return names.length <= 2 ? names.join(' and ') : `${names.slice(0, -1).join(', ')}, and ${names.at(-1)}`;
+}
+
+function lastCallNode() {
+  const call = state.phase.lastCall;
+  if (!call) return null;
+  const text = state.phase.type === 'discuss'
+    ? 'Last call. The vote is coming…'
+    : LAST_CALL_LINES[call.style](listNames(call.waiting.map((p) => p.name)));
+  return el('div', { class: 'last-call display' }, `${LAST_CALL_ICONS[call.style]} ${text}`);
 }
 
 function renderVillage() {
   const { phase, players } = state;
+  const slow = new Set(phase.type === 'discuss' ? [] : phase.lastCall?.waiting.map((p) => p.id));
   const aside = $('village');
   const heading = phase.type === 'lobby'
     ? `Villagers (${players.length}/${state.maxPlayers})`
@@ -133,6 +187,7 @@ function renderVillage() {
       else if (!p.alive) cls.push('dead');
       if (p.acting) cls.push(p.done ? 'done' : 'waiting');
       if (!p.connected) cls.push('offline');
+      if (slow.has(p.id)) cls.push('slow');
       return el('div', { class: cls.join(' ') },
         el('span', { class: 'dot' }),
         el('span', { class: 'name' }, p.name),
@@ -170,10 +225,25 @@ function copyLinkButton() {
   }, 'Copy link');
 }
 
-// Messages from the most recent Séance.
-function latestGhostMessages() {
-  const last = state.ghostMessages.at(-1)?.seance;
-  return state.ghostMessages.filter((m) => m.seance === last);
+const ROLE_SET_CHOICES = [
+  { key: 'full', label: 'All roles', desc: 'Witch, Familiar, Werewolf, Witch Hunter, Medium, and Villagers. Needs 5 or more players.' },
+  { key: 'simple', label: 'Simple', desc: 'Just the Witch, the Familiar, and Villagers. Good for small tables or a first game.' },
+];
+
+// Picks which roles the next game deals. Players see the choice in their lobby. A table too small
+// for the choice is dealt Simple roles, and the picker says so.
+function roleSetPicker() {
+  const current = ROLE_SET_CHOICES.find((c) => c.key === state.roleSetChoice) ?? ROLE_SET_CHOICES[0];
+  const forced = state.roleSet !== state.roleSetChoice;
+  return el('div', { class: 'role-set' },
+    el('div', { class: 'status-row' },
+      el('span', { class: 'muted' }, 'Roles:'),
+      ROLE_SET_CHOICES.map((c) => el('button', {
+        class: c.key === current.key ? 'selected' : '',
+        onclick: () => command('roleSet', c.key),
+      }, c.label))),
+    el('p', { class: 'muted' }, current.desc),
+    forced ? el('p', { class: 'muted' }, `With ${state.players.length} players, this game will be Simple.`) : null);
 }
 
 const screens = {
@@ -191,6 +261,7 @@ const screens = {
             'Village code: ', el('strong', { class: 'code' }, room?.code ?? '')),
           el('p', { class: 'muted' }, `${state.minPlayers}–${state.maxPlayers} players. Whoever is running this screen should join on their phone too.`),
           el('p', { class: 'muted' }, 'New players: the rules are on the join screen, under “How to play”.'),
+          canControl ? roleSetPicker() : null,
           canControl
             ? el('button', {
                 class: 'primary', disabled: !enough,
@@ -222,9 +293,9 @@ const screens = {
   discuss() {
     return [
       el('h1', { class: 'title' }, 'Discuss'),
+      el('div', { class: 'first-speaker display' }, `🕯️ ${state.phase.firstSpeaker.name} speaks first`),
       el('p', { class: 'hint' }, phaseHint(state.phase)),
       timerNode(),
-      ...latestGhostMessages().map((m) => el('p', { class: 'ghost-past' }, `${m.from} said: “${m.text}”`)),
     ];
   },
 
@@ -261,34 +332,6 @@ const screens = {
     return parts;
   },
 
-  seance() {
-    const s = state.seance;
-    const messages = state.ghostMessages.filter((m) => m.seance === state.phase.seance);
-    const several = state.ghosts.length > 1;
-    const allAnswered = s.answeredCount >= s.ghostCount;
-    return [
-      el('h1', { class: 'title' }, phaseTitle(state.phase)),
-      // One line per Ghost: their message once sent, otherwise a flickering placeholder.
-      ...state.ghosts.map((g) => {
-        const m = messages.find((x) => x.from === g.name);
-        return m
-          ? el('div', { class: 'ghost-msg fade-in' }, several ? el('div', { class: 'ghost-from' }, g.name) : null, `“${m.text}”`)
-          : el('div', { class: 'ghost-msg flicker', style: 'opacity:.5' }, `${g.name} stirs beyond the veil…`);
-      }),
-      el('div', { class: 'status-row' },
-        el('span', { class: `status ${s.messagesSent ? 'on' : ''}` },
-          several ? `👻 ${s.messagesSent} of ${s.ghostCount} messages received` : s.messagesSent ? '👻 Message received' : '👻 Awaiting message'),
-        s.mediumPresent
-          ? el('span', { class: `status ${s.questionAsked ? 'on' : ''}` },
-              !s.questionAsked ? '🔮 The Medium may ask one question'
-                : allAnswered ? `🔮 The ${several ? 'Ghosts have' : 'Ghost has'} answered the Medium`
-                : `🔮 The ${several ? 'Ghosts are' : 'Ghost is'} answering the Medium…`)
-          : null),
-      el('p', { class: 'hint' }, phaseHint(state.phase)),
-      timerNode(),
-    ];
-  },
-
   nominate() {
     return [
       el('h1', { class: 'title' }, phaseTitle(state.phase)),
@@ -317,7 +360,9 @@ const screens = {
       el('div', { class: 'factions' },
         el('div', { class: `faction ${o.village ? 'win' : 'lose'}` }, `Village ${o.village ? 'wins' : 'loses'}`),
         el('div', { class: `faction ${o.witch ? 'win' : 'lose'}` }, `Witch & Familiar ${o.witch ? 'win' : 'lose'}`),
-        el('div', { class: `faction ${o.werewolf ? 'win' : 'lose'}` }, `Werewolf ${o.werewolf ? 'wins' : 'loses'}`)),
+        o.players.some((p) => p.role === 'werewolf')
+          ? el('div', { class: `faction ${o.werewolf ? 'win' : 'lose'}` }, `Werewolf ${o.werewolf ? 'wins' : 'loses'}`)
+          : null),
       el('div', { class: 'roster' },
         o.players.map((p) =>
           el('div', { class: `card fade-in ${p.won ? 'won' : 'lost'}` },

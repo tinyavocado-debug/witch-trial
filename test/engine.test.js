@@ -4,7 +4,7 @@ import { assignRoles, MAX_PLAYERS, MIN_PLAYERS, ROLE_INFO, rolesForCount, traits
 import { forgedClue, trueClue, trueScryClue } from '../server/engine/clues.js';
 import { resolveRound } from '../server/engine/spells.js';
 import { evaluate } from '../server/engine/outcome.js';
-import { Game, SCHEDULE } from '../server/engine/game.js';
+import { Game, RITUAL_MS, SCHEDULE, scheduleFor } from '../server/engine/game.js';
 import { seeded } from '../server/engine/util.js';
 
 const ROLES = Object.keys(ROLE_INFO);
@@ -13,7 +13,7 @@ const ALL_ROLES_IN_PLAY = ['witch', 'familiar', 'werewolf', 'hunter', 'medium', 
 // --- roles ---
 
 test('role assignment always includes the five required roles', () => {
-  for (let n = MIN_PLAYERS; n <= MAX_PLAYERS; n++) {
+  for (let n = 5; n <= MAX_PLAYERS; n++) {
     const ids = Array.from({ length: n }, (_, i) => `p${i}`);
     const roles = Object.values(assignRoles(ids, seeded(n)));
     assert.equal(roles.length, n);
@@ -23,6 +23,36 @@ test('role assignment always includes the five required roles', () => {
   }
   assert.deepEqual(rolesForCount(5), ['witch', 'familiar', 'werewolf', 'hunter', 'medium']);
   assert.deepEqual(rolesForCount(6), ['witch', 'familiar', 'werewolf', 'hunter', 'medium', 'villager']);
+});
+
+test('four players are too few for all roles, so they are dealt the simple set', () => {
+  assert.equal(MIN_PLAYERS, 4);
+  assert.deepEqual(rolesForCount(4), ['witch', 'familiar', 'villager', 'villager']);
+  assert.deepEqual(rolesForCount(4, 'simple'), ['witch', 'familiar', 'villager', 'villager']);
+});
+
+test('the simple role set deals only the Witch, the Familiar, and Villagers', () => {
+  assert.deepEqual(rolesForCount(5, 'simple'), ['witch', 'familiar', 'villager', 'villager', 'villager']);
+  for (let n = MIN_PLAYERS; n <= MAX_PLAYERS; n++) {
+    const ids = Array.from({ length: n }, (_, i) => `p${i}`);
+    const roles = Object.values(assignRoles(ids, seeded(n), 'simple'));
+    assert.equal(roles.filter((r) => r === 'witch').length, 1);
+    assert.equal(roles.filter((r) => r === 'familiar').length, 1);
+    assert.equal(roles.filter((r) => r === 'villager').length, n - 2);
+  }
+});
+
+test('every role card states a goal and suggests how to reach it', () => {
+  for (const [role, info] of Object.entries(ROLE_INFO)) {
+    assert.ok(info.goal, role);
+    assert.ok(info.tips.length >= 2 && info.tips.every((t) => typeof t === 'string' && t), role);
+    // What a Curse quietly tells its caster is a secret of the game, never hinted on the card.
+    assert.ok(info.tips.every((t) => !/curse (a|someone|them)\b.*\b(learn|tells|reveals)/i.test(t)), role);
+  }
+  const { game, ids } = newGame(5);
+  game.start();
+  const you = game.playerView(ids[0]).you;
+  assert.deepEqual(you.tips, ROLE_INFO[you.role].tips);
 });
 
 // --- clues ---
@@ -164,6 +194,7 @@ test('a Villager\'s and Werewolf\'s Curse report what kind of magic the target u
   assert.equal(curseResult('v', 'h', { h: { type: 'curse', targets: ['w'] } }), 'Hana interfered with magic.');
   assert.equal(curseResult('v', 'h'), 'Nothing unusual: Hana did not work any magic.');
   assert.equal(curseResult('l', 'm', { m: { type: 'vision', targets: [] } }), 'Mara used investigative magic.');
+  assert.equal(curseResult('l', 'm', { m: { type: 'seance', targets: [], question: 'Who?' } }), 'Mara used investigative magic.');
   assert.equal(curseResult('l', 'm', { m: { type: 'curse', targets: ['w'] } }), 'Mara used disruptive magic.');
   assert.equal(curseResult('l', 'm'), 'Mara used neither investigative nor disruptive magic.');
 });
@@ -171,6 +202,7 @@ test('a Villager\'s and Werewolf\'s Curse report what kind of magic the target u
 test('the Familiar\'s Curse learns who the target\'s magic concerned, not what they learned', () => {
   assert.equal(curseResult('f', 'h', { h: { type: 'scry', targets: ['w'] } }), 'What Hana learned this round concerned Wendy.');
   assert.equal(curseResult('f', 'm', { m: { type: 'vision', targets: [] } }), 'What Mara learned this round concerned the Witch.');
+  assert.equal(curseResult('f', 'm', { m: { type: 'seance', targets: [], question: 'Who?' } }), 'What Mara learned this round concerned the Ghosts.');
   assert.equal(curseResult('f', 'v', { v: { type: 'curse', targets: ['l'] } }), 'What Vic learned this round concerned Lupin.');
   assert.match(curseResult('f', 'v'), /worked no magic/);
 });
@@ -290,6 +322,7 @@ test('a full game runs from roles to reveal', () => {
   for (const p of game.players) game.act(p.id, { type: 'ready' });
   assert.equal(game.phase.type, 'cast', 'all ready auto-advances');
 
+  assert.equal(game.playerView(byRole(game, 'medium').id).spells.some((s) => s.key === 'seance'), false, 'no Ghosts yet');
   // Round 1: everyone scries the next player.
   const living = () => game.living();
   const castAll = () => {
@@ -303,7 +336,12 @@ test('a full game runs from roles to reveal', () => {
   assert.equal(game.phase.type, 'discuss');
   for (const p of game.players) assert.equal(game.playerView(p.id).inbox.length, 1);
 
-  advance(90_000);
+  // A discussion has no clock: it lasts until the host moves on or sounds a last call.
+  advance(10 * 60_000);
+  assert.equal(game.phase.type, 'discuss');
+  assert.ok(game.hostCommand('lastCall').ok);
+  assert.equal(game.publicView().phase.lastCall.waiting.length, game.players.length, 'a discussion hurries everyone');
+  advance(10_000);
   assert.equal(game.phase.type, 'vote');
   const villager = byRole(game, 'villager');
   for (const p of living()) {
@@ -319,36 +357,43 @@ test('a full game runs from roles to reveal', () => {
   assert.equal(game.phase.type, 'cast');
   assert.equal(game.act(villager.id, { type: 'cast', spell: 'scry', targets: [byRole(game, 'witch').id] }).ok, false);
   const medium = byRole(game, 'medium');
-  assert.ok(game.playerView(medium.id).spells.some((s) => s.key === 'vision'));
-  castAll();
-  advance(150_000);
-  assert.equal(game.phase.type, 'seance');
+  const mediumSpells = game.playerView(medium.id).spells.map((s) => s.key);
+  assert.ok(mediumSpells.includes('vision') && mediumSpells.includes('seance'));
 
-  // Séance 1: one Ghost.
-  assert.equal(game.act(villager.id, { type: 'ghostMessage', text: 'one two three four five six seven eight nine' }).ok, false);
-  assert.ok(game.act(villager.id, { type: 'ghostMessage', text: 'Two monsters argued, but only one lied.' }).ok);
-  assert.equal(game.act(villager.id, { type: 'ghostAnswer', answer: 'Yes' }).ok, false, 'no answer before the question');
-  assert.ok(game.act(medium.id, { type: 'mediumQuestion' }).ok);
-  assert.equal(game.playerView(villager.id).seance.questionAsked, true);
-  assert.ok(game.act(villager.id, { type: 'ghostAnswer', answer: 'Unclear' }).ok);
-  assert.equal(game.act(villager.id, { type: 'ghostAnswer', answer: 'Yes' }).ok, false, 'only one answer');
-  assert.deepEqual(game.playerView(medium.id).seance.answers, [{ from: villager.name, answer: 'Unclear' }]);
-  assert.equal(game.playerView(byRole(game, 'hunter').id).seance.answers, null, 'answers are private to the Medium');
-  assert.equal(game.playerView(byRole(game, 'witch').id).seance.myAnswer, null);
-  assert.equal(JSON.stringify(game.publicView()).includes('Unclear'), false, 'laptop never shows the answer');
+  // Round 2: the Medium holds a Séance; everyone else scries.
+  assert.equal(game.act(medium.id, { type: 'cast', spell: 'seance', targets: [], question: '   ' }).ok, false, 'needs a question');
+  assert.ok(game.act(medium.id, { type: 'cast', spell: 'seance', targets: [], question: 'Is the Witch  still alive?' }).ok);
+  living().filter((p) => p.id !== medium.id).forEach((p, i, alive) => {
+    assert.ok(game.act(p.id, { type: 'cast', spell: 'scry', targets: [alive[(i + 1) % alive.length].id] }).ok);
+  });
+  assert.equal(game.phase.type, 'discuss');
+  assert.equal(game.playerView(medium.id).inbox.at(-1).text, 'Séance: you asked the Ghosts, “Is the Witch still alive?”');
 
-  // Ghosts see every other player's clues; the living do not.
+  // The Ghost sees the question and replies; only the Medium learns the reply.
+  assert.deepEqual(game.playerView(villager.id).seance, { question: 'Is the Witch still alive?', myReply: null });
+  assert.deepEqual(game.playerView(medium.id).seance.waitingFor, [villager.name]);
+  assert.equal(game.playerView(byRole(game, 'hunter').id).seance, undefined, 'the living never see the question');
+  assert.equal(JSON.stringify(game.publicView()).includes('still alive'), false, 'nor does the table screen');
+  assert.equal(game.act(byRole(game, 'hunter').id, { type: 'ghostReply', answer: 'Yes' }).ok, false, 'only Ghosts reply');
+  assert.equal(game.act(villager.id, { type: 'ghostReply', answer: 'Maybe' }).ok, false);
+  assert.equal(game.act(villager.id, { type: 'ghostReply', text: ' ' }).ok, false, 'a reply needs something in it');
+  assert.ok(game.act(villager.id, { type: 'ghostReply', answer: 'Yes', text: 'But not for long. Watch the quiet one.' }).ok);
+  assert.equal(game.act(villager.id, { type: 'ghostReply', answer: 'No' }).ok, false, 'only one reply');
+  assert.equal(game.playerView(medium.id).inbox.at(-1).text, `👻 ${villager.name}: Yes. “But not for long. Watch the quiet one.”`);
+  assert.deepEqual(game.playerView(medium.id).seance.waitingFor, []);
+
+  // Ghosts see every other player's clues, the Séance included; the living do not.
   const ghostView = game.playerView(villager.id);
   const othersClues = game.players.filter((q) => q.id !== villager.id).reduce((n, q) => n + (game.inbox[q.id]?.length ?? 0), 0);
   assert.equal(ghostView.allClues.length, othersClues);
   assert.ok(ghostView.allClues.every((c) => c.player && c.text));
   assert.equal(game.playerView(medium.id).allClues, undefined);
-  assert.equal(game.publicView().ghostMessages[0].text, 'Two monsters argued, but only one lied.');
 
-  // Second Trial follows Séance 1; the condemned player becomes a second Ghost, role hidden.
-  advance(180_000);
+  // The Second Trial follows straight on; the condemned player becomes a second Ghost, role hidden.
+  game.hostCommand('skip');
   assert.equal(game.phase.type, 'vote');
   assert.equal(game.phase.trial, 2);
+  assert.equal(game.act(villager.id, { type: 'ghostReply', answer: 'No' }).ok, false, 'the Séance closes with the discussion');
   assert.equal(game.act(villager.id, { type: 'vote', target: medium.id }).ok, false, 'Ghosts cannot vote');
   const villager2 = game.players.find((p) => p.role === 'villager' && p.alive);
   for (const p of living()) {
@@ -365,28 +410,11 @@ test('a full game runs from roles to reveal', () => {
   advance(12_000);
   assert.equal(game.phase.type, 'cast');
   assert.equal(game.phase.round, 3);
+  assert.equal(game.playerView(medium.id).spells.some((s) => s.key === 'seance'), false, 'one Séance per game');
   castAll();
-  advance(150_000);
-  assert.equal(game.phase.type, 'seance');
-  assert.equal(game.phase.seance, 2);
-
-  // Séance 2: both Ghosts message and answer; the Medium sees each answer labeled.
-  assert.ok(game.act(villager.id, { type: 'ghostMessage', text: 'Trust the quiet one.' }).ok);
-  assert.ok(game.act(villager2.id, { type: 'ghostMessage', text: 'Never trust the quiet one.' }).ok);
-  assert.equal(game.publicView().seance.messagesSent, 2);
-  assert.ok(game.act(medium.id, { type: 'mediumQuestion' }).ok);
-  assert.ok(game.act(villager.id, { type: 'ghostAnswer', answer: 'Yes' }).ok);
-  assert.deepEqual(game.playerView(medium.id).seance.answers, [
-    { from: villager.name, answer: 'Yes' },
-    { from: villager2.name, answer: null },
-  ]);
-  assert.ok(game.act(villager2.id, { type: 'ghostAnswer', answer: 'No' }).ok);
-  assert.equal(game.playerView(medium.id).seance.answers[1].answer, 'No');
-  assert.equal(game.playerView(villager.id).seance.myAnswer, 'Yes', 'a Ghost sees only their own answer');
-  assert.equal(game.playerView(villager.id).seance.answers, null);
-
-  advance(180_000);
-  assert.equal(game.phase.type, 'nominate', 'the Final Trial follows the second Séance');
+  assert.equal(game.playerView(villager.id).seance, undefined, 'no Séance this round');
+  game.hostCommand('skip');
+  assert.equal(game.phase.type, 'nominate', 'the Final Trial follows the last discussion');
 
   const witch = byRole(game, 'witch');
   const hunter = byRole(game, 'hunter');
@@ -419,10 +447,10 @@ test('a tied First Trial goes to a runoff, then a random pick', () => {
   game.hostCommand('skip'); // cast
   game.hostCommand('skip'); // discuss
   assert.equal(game.phase.type, 'vote');
-  advance(60_000); // no votes at all → everyone tied
+  game.hostCommand('skip'); // no votes at all → everyone tied
   assert.equal(game.phase.type, 'vote');
   assert.equal(game.trials[1].runoff, true);
-  advance(60_000);
+  game.hostCommand('skip');
   assert.equal(game.phase.type, 'verdict');
   assert.ok(game.trials[1].randomTieBreak);
   assert.equal(game.living().length, ids.length - 1);
@@ -454,18 +482,179 @@ test('a deadlocked Final Trial condemns nobody', () => {
   assert.equal(game.outcome.witch, byRole(game, 'witch').condemnedIn == null);
 });
 
-test('pause freezes the timer and addTime extends it', () => {
-  const { game, advance } = newGame(5);
+test('the table screen picks the role set in the lobby only, and it lasts into the next game', () => {
+  const { game } = newGame(5);
+  assert.equal(game.publicView().roleSet, 'full');
+  assert.equal(game.hostCommand('roleSet', 'nonsense').ok, false);
+  assert.equal(game.hostCommand('roleSet', 'toString').ok, false);
+  assert.ok(game.hostCommand('roleSet', 'simple').ok);
+  assert.equal(game.publicView().roleSet, 'simple');
   game.start();
+  assert.equal(game.hostCommand('roleSet', 'full').ok, false);
+  assert.deepEqual(new Set(game.players.map((p) => p.role)), new Set(['witch', 'familiar', 'villager']));
+  game.hostCommand('newGame');
+  assert.equal(game.roleSet, 'simple');
+});
+
+test('four players skip the Second Trial, so three stand at the Final Trial', () => {
+  assert.equal(scheduleFor(5), SCHEDULE);
+  assert.deepEqual(scheduleFor(4).filter((s) => s.trial).map((s) => `${s.type}${s.trial}`), ['vote1', 'verdict1', 'vote3', 'verdict3']);
+
+  const { game } = newGame(4);
+  assert.equal(game.publicView().roleSetChoice, 'full');
+  assert.equal(game.publicView().roleSet, 'simple', 'the lobby warns that this table will be Simple');
+  assert.ok(game.start().ok);
+  assert.deepEqual(game.players.map((p) => p.role).sort(), ['familiar', 'villager', 'villager', 'witch']);
+  assert.equal(game.playerView(game.players[0].id).roleSet, 'simple');
+  assert.equal(game.publicView().phase.totalSteps, SCHEDULE.length - 2);
+
+  const witch = byRole(game, 'witch');
+  const seen = [];
+  while (game.phase.type !== 'reveal') {
+    seen.push(game.phase.type + (game.phase.trial ?? game.phase.round ?? ''));
+    if (game.phase.type === 'vote' && game.phase.trial === 1) {
+      // Condemn a Villager so the Witch reaches the Final Trial.
+      const villager = byRole(game, 'villager');
+      for (const p of game.living()) game.act(p.id, { type: 'vote', target: p === villager ? witch.id : villager.id });
+      continue;
+    }
+    if (game.phase.type === 'nominate') {
+      assert.equal(game.living().length, 3);
+      const alive = game.living();
+      alive.forEach((p, i) => game.act(p.id, { type: 'nominate', target: alive[(i + 1) % alive.length].id }));
+      continue;
+    }
+    if (game.phase.type === 'vote' && game.phase.trial === 3) {
+      assert.equal(game.trials[3].candidates.length, 3);
+      for (const p of game.living()) game.act(p.id, { type: 'vote', target: p === witch ? game.living().find((q) => q !== witch).id : witch.id });
+      continue;
+    }
+    game.hostCommand('skip');
+  }
+  assert.deepEqual(seen.filter((s) => /^(vote|verdict|cast)/.test(s)), ['cast1', 'vote1', 'verdict1', 'cast2', 'cast3', 'vote3', 'verdict3']);
+  assert.equal(game.ghosts().length, 1);
+  assert.equal(witch.condemnedIn, 3);
+  assert.equal(game.outcome.village, true);
+
+  game.hostCommand('newGame');
+  assert.equal(game.roleSet, 'full', 'the table screen\'s choice survives a small game');
+});
+
+test('a simple game runs from roles to reveal with spells every round', () => {
+  for (let seed = 1; seed <= 20; seed++) {
+    const { game } = newGame(5, seed);
+    game.hostCommand('roleSet', 'simple');
+    game.start();
+    while (game.phase.type !== 'reveal') {
+      if (game.phase.type === 'cast') {
+        const alive = game.living();
+        alive.forEach((p, i) => {
+          const target = alive[(i + 1) % alive.length];
+          const spell = (i + game.phase.round) % 2 ? 'scry' : 'curse';
+          assert.ok(game.act(p.id, { type: 'cast', spell, targets: [target.id] }).ok);
+        });
+        continue;
+      }
+      game.hostCommand('skip');
+    }
+    for (const p of game.players) {
+      assert.ok((game.inbox[p.id] ?? []).every((c) => typeof c.text === 'string' && c.text), `seed ${seed}`);
+    }
+    assert.equal(game.outcome.werewolf, false);
+    assert.equal(game.outcome.village, byRole(game, 'witch').condemnedIn != null);
+  }
+});
+
+test('each discussion opens with a ritual that lands on a living first speaker', () => {
+  for (let seed = 1; seed <= 20; seed++) {
+    const { game } = newGame(7, seed);
+    game.start();
+    let previous = null;
+    while (game.phase.type !== 'reveal') {
+      if (game.phase.type === 'discuss') {
+        const { firstSpeaker, ritual } = game.phase;
+        const speaker = game.player(firstSpeaker.id);
+        assert.ok(speaker.alive, 'a Ghost never speaks first');
+        assert.notEqual(firstSpeaker.id, previous, 'never the same player twice in a row');
+        previous = firstSpeaker.id;
+        assert.equal(ritual.hops.at(-1).id, firstSpeaker.id, 'the flame stops on the first speaker');
+        assert.ok(ritual.hops.every((h) => game.player(h.id).alive));
+        assert.ok(ritual.hops.every((h, i) => i === 0 || (h.at > ritual.hops[i - 1].at && h.id !== ritual.hops[i - 1].id)));
+        assert.ok(ritual.landAt > ritual.hops.at(-1).at && ritual.endsAt <= RITUAL_MS + 1);
+        assert.deepEqual(game.publicView().phase.firstSpeaker, game.playerView(speaker.id).phase.firstSpeaker);
+      }
+      game.hostCommand('skip');
+    }
+  }
+});
+
+test('only defences and last calls show a countdown; a verdict moves on by itself', () => {
+  const { game, ids, advance } = newGame(5);
+  game.start();
+  assert.equal(game.timer, null, 'roles wait for everyone');
+  advance(60 * 60_000);
+  assert.equal(game.phase.type, 'roles');
+  for (const id of ids) game.act(id, { type: 'ready' });
+  assert.equal(game.timer, null, 'spells wait for everyone');
+  while (game.phase.type !== 'verdict') game.hostCommand('skip');
+  assert.equal(game.publicView().timer.silent, true, 'the verdict pause has no visible clock');
+  assert.equal(game.hostCommand('lastCall').ok, false);
+  advance(12_000);
+  assert.equal(game.phase.type, 'cast');
+  while (game.phase.type !== 'nominate') game.hostCommand('skip');
+  const [accused, ...accusers] = game.living();
+  for (const p of accusers) game.act(p.id, { type: 'nominate', target: accused.id });
+  game.act(accused.id, { type: 'nominate', target: accusers[0].id });
+  assert.equal(game.phase.type, 'defense');
+  assert.equal(game.publicView().timer.duration, 20_000);
+  assert.equal(game.publicView().timer.silent, false);
+  assert.equal(game.hostCommand('lastCall').ok, false, 'defences already have a clock');
+});
+
+test('a last call hurries whoever has not acted, then moves on', () => {
+  const { game, ids, advance } = newGame(6);
+  game.start();
+  for (const id of ids) game.act(id, { type: 'ready' });
+  assert.equal(game.phase.type, 'cast');
+  assert.equal(game.publicView().canLastCall, true);
+  const [slow, slower, ...quick] = game.players;
+  quick.forEach((p, i) => game.act(p.id, { type: 'cast', spell: 'scry', targets: [game.players[i].id] }));
+
+  assert.ok(game.hostCommand('lastCall').ok);
+  assert.equal(game.hostCommand('lastCall').ok, false, 'one last call per phase');
+  assert.equal(game.publicView().canLastCall, false);
+  const call = game.playerView(slow.id).phase.lastCall;
+  assert.ok(['eyes', 'knock', 'candle'].includes(call.style));
+  assert.deepEqual(call.waiting.map((p) => p.id), [slow.id, slower.id]);
+  assert.equal(call.watchers, quick.length);
+  assert.equal(game.timer.duration, 10_000);
+
+  game.act(slow.id, { type: 'cast', spell: 'curse', targets: [slower.id] });
+  assert.deepEqual(game.publicView().phase.lastCall.waiting.map((p) => p.id), [slower.id]);
+  assert.equal(game.publicView().phase.lastCall.watchers, quick.length + 1, 'another pair of eyes opens');
+
+  // Pausing holds the last call; +30s extends it.
   game.hostCommand('pause');
   advance(120_000);
-  assert.equal(game.phase.type, 'roles');
+  assert.equal(game.phase.type, 'cast');
   game.hostCommand('resume');
   game.hostCommand('addTime');
-  advance(80_000);
-  assert.equal(game.phase.type, 'roles');
-  advance(10_000);
+  advance(35_000);
   assert.equal(game.phase.type, 'cast');
+  advance(6_000);
+  assert.equal(game.phase.type, 'discuss');
+  assert.equal(game.inbox[slower.id].at(-1).text, 'You cast nothing this round.');
+
+  // The effect never repeats from one last call to the next.
+  const styles = [game.phase.lastCall ?? null];
+  for (let i = 0; i < 30; i++) {
+    game.hostCommand('lastCall');
+    styles.push(game.phase.lastCall);
+    game.hostCommand('skip');
+    if (!['roles', 'cast', 'discuss', 'vote', 'nominate'].includes(game.phase.type)) break;
+  }
+  const called = styles.filter(Boolean);
+  assert.ok(called.every((st, i) => i === 0 || st !== called[i - 1]));
 });
 
 test('player views never leak other roles before the reveal', () => {
